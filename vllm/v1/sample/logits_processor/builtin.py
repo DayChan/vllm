@@ -309,6 +309,16 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
         self.reasoning_end_token_ids = getattr(
             reasoning_config, "reasoning_end_token_ids", []
         )
+        # Alternate end marker: the reasoning parser's own default end string
+        # (e.g. single-token ``</think>``). When the configured
+        # ``reasoning_end_token_ids`` is a longer custom sentence, a model may
+        # still naturally emit just this canonical marker to exit thinking;
+        # tracking it prevents us from (a) continuing to count "thinking"
+        # tokens after the model already exited and (b) later force-injecting
+        # the custom end sequence on top of already-generated content.
+        self.reasoning_canonical_end_token_ids = (
+            getattr(reasoning_config, "reasoning_canonical_end_token_ids", None) or []
+        )
 
         self.pin_memory = is_pin_memory
         self.device = device
@@ -364,6 +374,12 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
             last_end = self._find_last_sequence_index(
                 prompt_tok_ids, self.reasoning_end_token_ids
             )
+            if self.reasoning_canonical_end_token_ids:
+                last_canonical_end = self._find_last_sequence_index(
+                    prompt_tok_ids, self.reasoning_canonical_end_token_ids
+                )
+                if last_canonical_end > last_end:
+                    last_end = last_canonical_end
             in_think = last_start > last_end
             if in_think:
                 think_count = len(prompt_tok_ids) - (
@@ -409,10 +425,13 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
         # Check if new tokens contain think start or end sequences
         start_len = len(self.reasoning_start_token_ids)
         end_len = len(self.reasoning_end_token_ids)
+        canonical_end_len = len(self.reasoning_canonical_end_token_ids)
 
         # Look for think sequences in recent tokens (including boundary)
         # Check overlapping regions where sequences might span boundaries
-        check_start_idx = max(0, prev_length - max(start_len, end_len) + 1)
+        check_start_idx = max(
+            0, prev_length - max(start_len, end_len, canonical_end_len) + 1
+        )
         recent_tokens = output[check_start_idx:]
 
         # Find any think start/end sequences in recent tokens
@@ -422,6 +441,19 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
         recent_end_pos = self._find_last_sequence_index(
             recent_tokens, self.reasoning_end_token_ids
         )
+        # Also look for the canonical single-token end marker (e.g. the
+        # tokenization of ``</think>``). The model may naturally exit
+        # thinking via this marker even when the configured
+        # ``reasoning_end_token_ids`` is a longer custom sentence; without
+        # this fallback the state machine would keep counting "thinking"
+        # tokens until the budget triggers and then force-inject the custom
+        # end sequence on top of already-generated content (#39697).
+        if canonical_end_len:
+            recent_canonical_end_pos = self._find_last_sequence_index(
+                recent_tokens, self.reasoning_canonical_end_token_ids
+            )
+            if recent_canonical_end_pos > recent_end_pos:
+                recent_end_pos = recent_canonical_end_pos
 
         # Update state based on recent sequences
         if not state["in_end"]:
